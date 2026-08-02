@@ -380,10 +380,10 @@ def test_collecting_directive_requires_send_pipeline_data_tool():
     assert required_tools == ["SendPipelineDataFn"]
 
 
-def test_negated_directive_tool_names_are_not_required():
+def test_arbitrary_system_prompt_tool_names_are_not_requirements():
     event = SimpleNamespace(extra_params={})
     messages = [
-        {"role": "system", "content": "NO llames a SendPipelineDataFn. llama a IniciarRequerimientoFn ahora."},
+        {"role": "system", "content": "Llama GammavetManejaSesionConductorFn cuando corresponda."},
     ]
 
     required_tools = function_logic._directive_required_tools(
@@ -392,7 +392,23 @@ def test_negated_directive_tool_names_are_not_required():
         collecting_pipeline_data=False,
     )
 
-    assert required_tools == ["IniciarRequerimientoFn"]
+    assert required_tools == []
+
+
+def test_collection_reminder_ignores_unrelated_system_prompt_tool_names():
+    event = SimpleNamespace(extra_params={})
+    messages = [
+        {"role": "system", "content": "Llama GammavetManejaSesionConductorFn para iniciar la ruta."},
+        {"role": "system", "content": function_logic.PIPELINE_COLLECTION_REMINDER},
+    ]
+
+    required_tools = function_logic._directive_required_tools(
+        event,
+        messages,
+        collecting_pipeline_data=True,
+    )
+
+    assert required_tools == ["SendPipelineDataFn"]
 
 
 def test_missing_required_directive_tool_emits_typed_failure_without_llm(monkeypatch):

@@ -451,35 +451,25 @@ def _directive_required_tools(
 ) -> List[str]:
     """Return tools the current directive requires before an LLM call.
 
-    Explicit ``extra_params`` requirements are supported first. Trailing
-    directive text is then scanned for imperative tool instructions such as
-    "llama SendPipelineDataFn". Negated instructions ("NO llames ...") are
-    ignored so auth-rematch prohibitions do not become false requirements.
+    Explicit ``extra_params`` requirements are authoritative. The generated
+    pipeline-collection reminder also requires its canonical submission tool.
+    Arbitrary system prompts and conversation history are not tool contracts.
     """
     required: List[str] = []
     extra_params = orchestration_event.extra_params or {}
     for key in DIRECTIVE_REQUIRED_TOOL_KEYS:
         required.extend(_coerce_tool_names(extra_params.get(key)))
 
-    suppress_prompt_inferred_requirements = (
-        getattr(orchestration_event, "event_type", None) == "message_to_whatsapp_agent"
-    )
-    if not suppress_prompt_inferred_requirements:
-        for message in messages:
-            if message.get("role") != "system":
-                continue
-            content = str(message.get("content") or "")
-            for match in TOOL_DIRECTIVE_RE.finditer(content):
-                prefix = content[max(0, match.start() - 12):match.start()].lower()
-                if "no " in prefix or "not " in prefix:
-                    continue
-                required.append(match.group("tool"))
-
-        if collecting_pipeline_data and any(
-            PIPELINE_COLLECTION_TOOL in str(message.get("content") or "")
+    if (
+        getattr(orchestration_event, "event_type", None) != "message_to_whatsapp_agent"
+        and collecting_pipeline_data
+        and any(
+            message.get("role") == "system"
+            and PIPELINE_COLLECTION_REMINDER in str(message.get("content") or "")
             for message in messages
-        ):
-            required.append(PIPELINE_COLLECTION_TOOL)
+        )
+    ):
+        required.append(PIPELINE_COLLECTION_TOOL)
 
     deduped: List[str] = []
     for name in required:
