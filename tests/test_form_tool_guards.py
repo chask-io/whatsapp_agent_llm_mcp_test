@@ -144,6 +144,12 @@ def test_status_none_context_none_and_history_unavailable_mark_withheld(monkeypa
 def test_collecting_keeps_whatsapp_send_tool_with_canonical_submit_tool(monkeypatch):
     monkeypatch.setattr(function_logic, "can_resubmit", lambda *a, **k: True)
     wrapper = _collecting_wrapper(
+        function_schemas=[
+            _tool("WhatsappAlUsuarioFn"),
+            _tool("SendPipelineDataFn"),
+            _tool("EnviarMensajeAlRequerimientoFn"),
+            _tool("TenantMcpFn"),
+        ],
         _get_form_context=lambda: function_logic.FormContext(
             pipeline_id="pipeline",
             schema_version="v1",
