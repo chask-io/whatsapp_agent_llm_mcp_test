@@ -1,5 +1,6 @@
 import json
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from test_auth_rematch_system_prompt import function_logic
 
@@ -219,3 +220,91 @@ def test_whatsapp_schema_fetch_failure_disables_submit_but_keeps_user_tool():
     tools = function_logic._WhatsAppAgentWrapper._tools_for_current_event(wrapper)
 
     assert tools == [_tool("WhatsappAlUsuarioFn")]
+
+
+def _form_context_wrapper():
+    wrapper = object.__new__(function_logic._WhatsAppAgentWrapper)
+    wrapper.orchestration_event = SimpleNamespace(
+        orchestration_session_uuid="session-1",
+        access_token="token",
+        organization=SimpleNamespace(organization_id="org-1"),
+    )
+    wrapper._form_context_loaded = False
+    wrapper._form_context = None
+    wrapper._active_requirement_response = {"active_pipeline": {"id": 77457}}
+    wrapper._collection_status = lambda: True
+    return wrapper
+
+
+def test_runtime_collection_loads_runtime_form_instead_of_empty_static_form():
+    wrapper = _form_context_wrapper()
+    calls = []
+
+    def api_call(name, **kwargs):
+        calls.append((name, kwargs))
+        if name == "get_active_runtime_required_data_request":
+            return {"active": True, "required_data_request_uuid": "request-1"}
+        if name == "get_runtime_required_data_form":
+            return {
+                "pipeline_id": 77457,
+                "schema_version": "runtime-v1",
+                "fields": [
+                    {"field_id": "sku_1", "label": "SKU 1", "type": "texto"},
+                    {"field_id": "sku_3", "label": "SKU 3", "type": "texto"},
+                ],
+                "status": "needs_input",
+                "missing": [{"field_id": "sku_1"}, {"field_id": "sku_3"}],
+            }
+        raise AssertionError(f"Unexpected API call: {name}")
+
+    registered = {
+        "get_active_runtime_required_data_request": object(),
+        "get_runtime_required_data_form": object(),
+        "get_required_data_form": object(),
+    }
+    with (
+        patch.object(function_logic.pipeline_api_manager, "call", side_effect=api_call),
+        patch.object(function_logic.pipeline_api_manager, "endpoints", registered),
+    ):
+        context = wrapper._get_form_context()
+
+    assert context.schema_version == "runtime-v1"
+    assert [field["field_id"] for field in context.fields] == ["sku_1", "sku_3"]
+    assert [name for name, _ in calls] == [
+        "get_active_runtime_required_data_request",
+        "get_runtime_required_data_form",
+    ]
+    assert calls[1][1]["required_data_request_uuid"] == "request-1"
+
+
+def test_static_collection_keeps_static_form_fallback():
+    wrapper = _form_context_wrapper()
+    calls = []
+
+    def api_call(name, **kwargs):
+        calls.append(name)
+        if name == "get_active_runtime_required_data_request":
+            return {"active": False}
+        if name == "get_required_data_form":
+            return {
+                "schema_version": "static-v1",
+                "fields": [{"field_id": "name", "label": "Name", "type": "texto"}],
+            }
+        raise AssertionError(f"Unexpected API call: {name}")
+
+    registered = {
+        "get_active_runtime_required_data_request": object(),
+        "get_runtime_required_data_form": object(),
+        "get_required_data_form": object(),
+    }
+    with (
+        patch.object(function_logic.pipeline_api_manager, "call", side_effect=api_call),
+        patch.object(function_logic.pipeline_api_manager, "endpoints", registered),
+    ):
+        context = wrapper._get_form_context()
+
+    assert context.schema_version == "static-v1"
+    assert calls == [
+        "get_active_runtime_required_data_request",
+        "get_required_data_form",
+    ]

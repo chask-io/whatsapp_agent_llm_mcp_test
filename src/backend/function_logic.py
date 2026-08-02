@@ -717,14 +717,35 @@ class _WhatsAppAgentWrapper(AgentWrapper):
             pipeline_id = (active.get("active_pipeline") or {}).get("id")
             if not pipeline_id:
                 return None
-            self._ensure_get_required_data_form_registered()
-            form = pipeline_api_manager.call(
-                "get_required_data_form",
-                pipeline_id=pipeline_id,
-                orchestration_session_uuid=self.orchestration_event.orchestration_session_uuid,
-                access_token=self.orchestration_event.access_token,
-                organization_id=self.orchestration_event.organization.organization_id,
+            session_uuid = self.orchestration_event.orchestration_session_uuid
+            request_auth = {
+                "access_token": self.orchestration_event.access_token,
+                "organization_id": self.orchestration_event.organization.organization_id,
+            }
+            self._ensure_runtime_required_data_form_registered()
+            runtime_request = pipeline_api_manager.call(
+                "get_active_runtime_required_data_request",
+                orchestration_session_uuid=session_uuid,
+                **request_auth,
             )
+            if isinstance(runtime_request, dict) and runtime_request.get("active") is True:
+                request_uuid = runtime_request.get("required_data_request_uuid")
+                if not request_uuid:
+                    raise ValueError("Active runtime required-data request UUID is unavailable")
+                form = pipeline_api_manager.call(
+                    "get_runtime_required_data_form",
+                    required_data_request_uuid=request_uuid,
+                    orchestration_session_uuid=session_uuid,
+                    **request_auth,
+                )
+            else:
+                self._ensure_get_required_data_form_registered()
+                form = pipeline_api_manager.call(
+                    "get_required_data_form",
+                    pipeline_id=pipeline_id,
+                    orchestration_session_uuid=session_uuid,
+                    **request_auth,
+                )
             self._form_context = parse_form_context(active, form)
         except Exception as exc:
             logger.error("Failed to load canonical pipeline form: %s", exc)
@@ -744,6 +765,34 @@ class _WhatsAppAgentWrapper(AgentWrapper):
                     "orchestration_session_uuid": orchestration_session_uuid,
                 }
             }
+
+    @staticmethod
+    def _ensure_runtime_required_data_form_registered() -> None:
+        endpoints = getattr(pipeline_api_manager, "endpoints", {})
+        if "get_active_runtime_required_data_request" not in endpoints:
+            @pipeline_api_manager.register(
+                "get_active_runtime_required_data_request",
+                "get-active-runtime-required-data-request",
+                method="GET",
+            )
+            def get_active_runtime_required_data_request(*, orchestration_session_uuid: str):
+                return {"params": {"orchestration_session_uuid": orchestration_session_uuid}}
+
+        if "get_runtime_required_data_form" not in endpoints:
+            @pipeline_api_manager.register(
+                "get_runtime_required_data_form",
+                "get-runtime-required-data-form",
+                method="GET",
+            )
+            def get_runtime_required_data_form(
+                *, required_data_request_uuid: str, orchestration_session_uuid: str
+            ):
+                return {
+                    "params": {
+                        "required_data_request_uuid": required_data_request_uuid,
+                        "orchestration_session_uuid": orchestration_session_uuid,
+                    }
+                }
 
     def _get_conversation_history_for_tools(self) -> List[Dict[str, Any]]:
         """Use WhatsApp-formatted history for tenant MCP preflight discovery."""
