@@ -427,7 +427,7 @@ def _select_tools_for_event(agent: Any) -> List[Dict[str, Any]]:
             "SendPipelineDataFn retained despite can_resubmit()=False: "
             "collection_remedy_recovery marker present on this recovery turn"
         )
-    return apply_form_schema(_filter_send_pipeline_tools(tools), context)
+    return apply_form_schema(tools, context)
 
 
 def _coerce_tool_names(value: Any) -> List[str]:

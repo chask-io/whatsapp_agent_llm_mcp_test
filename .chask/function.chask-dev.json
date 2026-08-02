@@ -1,0 +1,8 @@
+{
+	"function_uuid": "e9c6452a-fc04-4429-a16d-086ce91e3465",
+	"organization_id": "c186a320-7f84-4004-b591-1b9880fb7bfd",
+	"function_arn": "arn:aws:lambda:us-east-1:138871434756:function:WhatsappAgentLlmMcpFn-a16d086ce91e3465",
+	"function_name": "WhatsappAgentLlmMcpFn",
+	"git_ref": "w-mcp-whatsapp-real-agent-fork",
+	"last_published_at": "2026-08-02T17:15:22.979Z"
+}

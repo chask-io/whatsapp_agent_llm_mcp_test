@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 from test_auth_rematch_system_prompt import function_logic
+from backend.form_tool_contract import FormContext
 
 
 def _tool(name):
@@ -139,6 +140,37 @@ def test_status_none_context_none_and_history_unavailable_mark_withheld(monkeypa
     history_unavailable_wrapper = _collecting_wrapper(_history_available=False)
     function_logic._WhatsAppAgentWrapper._tools_for_current_event(history_unavailable_wrapper)
     assert history_unavailable_wrapper._withheld_tools == {"SendPipelineDataFn"}
+
+
+def test_collecting_keeps_whatsapp_send_tool_with_canonical_submit_tool(monkeypatch):
+    monkeypatch.setattr(function_logic, "can_resubmit", lambda *a, **k: True)
+    wrapper = _collecting_wrapper(
+        function_schemas=[
+            _tool("WhatsappAlUsuarioFn"),
+            _tool("SendPipelineDataFn"),
+            _tool("EnviarMensajeAlRequerimientoFn"),
+            _tool("TenantMcpFn"),
+        ],
+        _get_form_context=lambda: FormContext(
+            pipeline_id="pipeline",
+            schema_version="v1",
+            fields=[{"field_id": "name", "label": "Name", "type": "text"}],
+            state={},
+        )
+    )
+
+    tools = function_logic._WhatsAppAgentWrapper._tools_for_current_event(wrapper)
+
+    assert [tool["function"]["name"] for tool in tools] == [
+        "WhatsappAlUsuarioFn",
+        "SendPipelineDataFn",
+    ]
+    submit_tool = tools[1]["function"]
+    assert submit_tool["parameters"]["required"] == [
+        "pipeline_id",
+        "schema_version",
+        "data",
+    ]
 
 
 def test_message_to_whatsapp_agent_empty_toolset_falls_back_without_send_pipeline():
