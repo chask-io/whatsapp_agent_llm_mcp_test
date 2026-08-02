@@ -83,10 +83,13 @@ def _fetch_organization_context(oe: OrchestrationEvent, channel_id: str) -> str:
     from api.agent_requests import agent_api_manager
 
     creds = _get_api_credentials(oe)
-    context = agent_api_manager.call(
-        "get-context-by-channel", channel_id=channel_id, **creds,
-    )
-    return context.get("context", "")
+    try:
+        context = agent_api_manager.call(
+            "get-context-by-channel", channel_id=channel_id, **creds,
+        )
+        return context.get("context", "")
+    except Exception:
+        return ""
 
 
 def _fetch_user_data(oe: OrchestrationEvent) -> Dict[str, Any]:
@@ -130,6 +133,11 @@ def _fetch_active_requirements(oe: OrchestrationEvent) -> str:
         f"  Título: {title}\n"
         f"  Descripción: {description}"
     )
+
+
+def is_platform_base_assistant(oe: OrchestrationEvent) -> bool:
+    """Return True when the event originates from the platform base-assistant entry point."""
+    return (oe.extra_params or {}).get("platform_entry_point") == "base_assistant"
 
 
 def apply_template_variables(template: str, data: Dict[str, Any]) -> str:
@@ -188,7 +196,7 @@ def get_whatsapp_prompt_data(oe: OrchestrationEvent) -> Dict[str, Any]:
     channel_id = _fetch_whatsapp_channel_id(oe)
     org_context = _fetch_organization_context(oe, channel_id)
     user_data = _fetch_user_data(oe)
-    client_requirements = _fetch_active_requirements(oe)
+    client_requirements = "" if is_platform_base_assistant(oe) else _fetch_active_requirements(oe)
 
     validate_user = (
         "Hay que validar al usuario"

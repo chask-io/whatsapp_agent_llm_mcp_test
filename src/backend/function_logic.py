@@ -20,6 +20,7 @@ from chask_foundation.backend.agent_wrapper import (
 )
 from chask_foundation.backend.models import OrchestrationEvent
 from api.orchestrator_requests import orchestrator_api_manager
+from api.pipeline_requests import pipeline_api_manager
 from api.internal_whatsapp_requests import internal_whatsapp_api_manager
 
 from .whatsapp_prompt_builder import (
@@ -27,8 +28,17 @@ from .whatsapp_prompt_builder import (
     build_auth_rematch_directive_text,
     build_whatsapp_system_prompt,
     get_whatsapp_prompt_data,
+    is_platform_base_assistant,
 )
 from .whatsapp_event_formatter import WhatsAppEventFormatter, WHATSAPP_DEFAULT_EVENTS
+from .form_tool_contract import (
+    apply_form_schema,
+    build_collection_directive,
+    can_resubmit,
+    parse_form_context,
+    remedy_recovery_active,
+    remove_send_pipeline_tool,
+)
 
 LAMBDA_NAME = os.getenv("AWS_LAMBDA_FUNCTION_NAME", "whatsapp_agent_llm")
 logger = logging.getLogger(__name__)
@@ -46,8 +56,9 @@ OPERATOR_REMINDER_TEXT = (
 
 PIPELINE_COLLECTION_REMINDER = (
     "Recuerda: hay un flujo activo esperando datos. "
-    "Cuando tengas la información requerida, llama a SendPipelineDataFn "
-    "para iniciar la ejecución."
+    "Pregunta en un solo mensaje por TODOS los campos missing/invalid del último resultado; "
+    "no vuelvas a pedir accepted. Cuando tengas información nueva, llama a "
+    "SendPipelineDataFn usando exclusivamente el formulario canónico."
 )
 
 TENANT_MCP_SYSTEM_GUARD = (
@@ -66,6 +77,35 @@ TENANT_MCP_SYSTEM_GUARD = (
     "- En llamadas exitosas, evita repetir tenant_mcp con la misma función, "
     "acción y parámetros si el resultado ya permite responder.\n"
     "[Fin Instrucciones Tenant MCP]"
+)
+
+PIPELINE_COLLECTION_TOOL_NAMES = {"WhatsappAlUsuarioFn", "SendPipelineDataFn"}
+PIPELINE_COLLECTION_TOOL = "SendPipelineDataFn"
+DIRECTIVE_REQUIRED_TOOL_KEYS = (
+    "required_directive_tools",
+    "required_tools",
+)
+TOOL_DIRECTIVE_RE = re.compile(
+    r"(?:llama(?:\s+a)?(?:\s+la\s+funci[oó]n)?|usa(?:\s+la\s+herramienta)?|call|use)\s+"
+    r"(?P<tool>[A-Za-z_][A-Za-z0-9_]*Fn)\b",
+    re.IGNORECASE,
+)
+WHATSAPP_SEND_TOOL_NAMES = {"WhatsappAlUsuarioFn"}
+# Observability allowlist only, NOT a control-flow gate: a status string
+# outside this set still resolves correctly to "not collecting" in
+# _collection_status(), it only additionally logs a warning so we notice
+# chask_api introducing a new status. Do NOT reinstate a raise/deadlock branch
+# for values missing from this set — that is exactly the bug this allowlist
+# used to cause (a session in an unlisted status permanently lost
+# SendPipelineDataFn and could never recover).
+RECOGNIZED_SESSION_STATUSES = {
+    "active", "completed", "closed", "obtaining_data", "creating_pipeline",
+    "collecting_pipeline_data", "executing_pipeline", "paused", "failed", "timed_out",
+    "paused_error_loop", "created", "canceled", "cancelled",
+}
+OPERATOR_WHATSAPP_DIRECTIVE = (
+    "Esta instrucción viene del operador para responder al usuario por WhatsApp. "
+    "Debes usar únicamente WhatsappAlUsuarioFn; no envíes datos del formulario."
 )
 
 
@@ -88,6 +128,35 @@ def _control_plane_api_base_url() -> str:
     if not base_url.endswith("/api/v2"):
         base_url = f"{base_url}/api/v2"
     return base_url
+
+
+def _filter_pipeline_collection_tools(schemas: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Keep only tools that are safe while collecting pipeline data."""
+    return [
+        schema for schema in schemas
+        if _tool_name_from_schema(schema) in PIPELINE_COLLECTION_TOOL_NAMES
+    ]
+
+
+def _filter_send_pipeline_tools(schemas: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Keep only the canonical form submission tool."""
+    return [
+        schema
+        for schema in schemas
+        if _tool_name_from_schema(schema) == "SendPipelineDataFn"
+    ]
+
+def _filter_whatsapp_send_tools(schemas: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Keep only the user-facing WhatsApp send tool."""
+    return [schema for schema in schemas if _tool_name_from_schema(schema) in WHATSAPP_SEND_TOOL_NAMES]
+PLATFORM_BASE_ASSISTANT_PROMPT = (
+    "Eres el asistente base de WhatsApp de la plataforma Chask, atendiendo a {bot_name}.\n\n"
+    "El usuario es {user_data} de la organización {organizacion_name}.\n\n"
+    "Responde consultas generales sobre la plataforma, orienta al usuario, y ayuda con lo que "
+    "necesite. No tienes contexto de pipelines ni flujos activos en esta sesión — actúa como "
+    "asistente conversacional general.\n\n"
+    "Responde en el idioma del usuario. Sé conciso y directo."
+)
 
 
 def _runtime_tenant_mcp_context(
@@ -133,6 +202,7 @@ def _runtime_tenant_mcp_context(
         "tenant_organization_id": org_uuid,
         "organization_name": oe.organization.organization_name,
     }
+
 
 _PAUSE_BLOCK_FIELDS = (
     ("reason", "reason"),
@@ -246,6 +316,178 @@ def _extract_pause_block_from_events(
     return None
 
 
+def _tool_name_from_schema(schema: Dict[str, Any]) -> Optional[str]:
+    """Extract a tool name from either an OpenAI tool schema (``{"function":
+    {"name": ...}}``) or a raw equipped-function API object (``{"display_name":
+    ..., "function_name": ...}``), whichever shape ``schema`` happens to be.
+    """
+    if not isinstance(schema, dict):
+        return None
+
+    function_schema = schema.get("function")
+    if isinstance(function_schema, dict) and function_schema.get("name"):
+        return str(function_schema["name"])
+
+    for key in ("name", "display_name", "function_name"):
+        value = schema.get(key)
+        if value:
+            return str(value)
+    return None
+
+
+def _equipped_tool_names(function_schemas: List[Dict[str, Any]]) -> set[str]:
+    return {
+        name
+        for name in (_tool_name_from_schema(schema) for schema in function_schemas)
+        if name
+    }
+
+
+def _record_withheld(
+    agent: Any, before: List[Dict[str, Any]], after: List[Dict[str, Any]]
+) -> None:
+    """Record any tool present in ``before`` but absent from ``after`` on ``agent``.
+
+    A plain function rather than a method: diffs actual removals instead of
+    enumerating which tool a given filter is expected to drop, so every
+    withholding site — present or future, in this class or the base class —
+    is covered by construction. ``_missing_required_directive_tools`` only
+    needs to subtract the accumulated ``agent._withheld_tools`` set.
+    Accumulates across calls (e.g. a pipeline-conditional exclusion at init
+    time plus a per-turn collection-status exclusion later) instead of
+    resetting, so earlier recordings are never silently dropped.
+    """
+    withheld = getattr(agent, "_withheld_tools", None) or set()
+    withheld |= _equipped_tool_names(before) - _equipped_tool_names(after)
+    agent._withheld_tools = withheld
+
+
+def _is_collection_remedy_recovery(events: List[Dict[str, Any]]) -> bool:
+    """Return whether a collection recovery nudge is active for this turn.
+
+    Single read site for the ``collection_remedy_recovery`` marker so the two
+    consumers — tool equipping in ``_select_tools_for_event`` and the
+    directive text in ``_prepare_messages`` — can never drift out of sync.
+    See ``remedy_recovery_active`` for why this reads event history rather
+    than the current event's ``extra_params``.
+    """
+    return remedy_recovery_active(events)
+
+
+def _select_tools_for_event(agent: Any) -> List[Dict[str, Any]]:
+    """Choose the safe, canonical tool subset for the agent's current event.
+
+    A module-level function (like ``_record_withheld``) rather than a method,
+    so it stays call-compatible with the ``SimpleNamespace``-based unit tests
+    that invoke ``_tools_for_current_event`` unbound.
+    """
+    if agent.orchestration_event.event_type == "message_to_whatsapp_agent":
+        tools = _filter_whatsapp_send_tools(agent.function_schemas)
+        if not tools:
+            # Previously an uncaught RuntimeError propagating out of
+            # process_request. Degrade instead of crashing: fall back to the
+            # full toolset minus SendPipelineDataFn, so the agent can still
+            # respond without this misconfiguration widening exposure to
+            # pipeline-data submission.
+            logger.error(
+                "WhatsappAlUsuarioFn not equipped for message_to_whatsapp_agent; "
+                "falling back to full toolset instead of aborting the turn"
+            )
+            return remove_send_pipeline_tool(agent.function_schemas)
+        return tools
+    if is_platform_base_assistant(agent.orchestration_event):
+        return agent.function_schemas
+
+    status = agent._collection_status()
+    if status is False:
+        return agent.function_schemas
+    tools = _filter_pipeline_collection_tools(agent.function_schemas)
+    if status is None:
+        logger.error("Collection status unavailable; failing closed to user-send only")
+        return remove_send_pipeline_tool(tools)
+    context = agent._get_form_context()
+    if context is None:
+        logger.error("Canonical form unavailable; SendPipelineDataFn disabled")
+        return remove_send_pipeline_tool(tools)
+    if not getattr(agent, "_history_available", False):
+        logger.error("Event history unavailable; SendPipelineDataFn disabled")
+        return remove_send_pipeline_tool(tools)
+    resubmit_allowed = can_resubmit(
+        getattr(agent, "_raw_events", []), "received_whatsapp_message", context.state
+    )
+    remedy_recovery = _is_collection_remedy_recovery(getattr(agent, "_raw_events", []))
+    if not resubmit_allowed:
+        if not remedy_recovery:
+            logger.info(
+                "SendPipelineDataFn withheld: can_resubmit() is False "
+                "(no new relevant user input since the last submission result)"
+            )
+            return remove_send_pipeline_tool(tools)
+        logger.info(
+            "SendPipelineDataFn retained despite can_resubmit()=False: "
+            "collection_remedy_recovery marker present on this recovery turn"
+        )
+    return apply_form_schema(_filter_send_pipeline_tools(tools), context)
+
+
+def _coerce_tool_names(value: Any) -> List[str]:
+    if isinstance(value, str):
+        return [value]
+    if not isinstance(value, (list, tuple, set)):
+        return []
+
+    names = []
+    for item in value:
+        if isinstance(item, str) and item:
+            names.append(item)
+    return names
+
+
+def _directive_required_tools(
+    orchestration_event: OrchestrationEvent,
+    messages: List[Dict[str, Any]],
+    *,
+    collecting_pipeline_data: bool,
+) -> List[str]:
+    """Return tools the current directive requires before an LLM call.
+
+    Explicit ``extra_params`` requirements are supported first. Trailing
+    directive text is then scanned for imperative tool instructions such as
+    "llama SendPipelineDataFn". Negated instructions ("NO llames ...") are
+    ignored so auth-rematch prohibitions do not become false requirements.
+    """
+    required: List[str] = []
+    extra_params = orchestration_event.extra_params or {}
+    for key in DIRECTIVE_REQUIRED_TOOL_KEYS:
+        required.extend(_coerce_tool_names(extra_params.get(key)))
+
+    suppress_prompt_inferred_requirements = (
+        getattr(orchestration_event, "event_type", None) == "message_to_whatsapp_agent"
+    )
+    if not suppress_prompt_inferred_requirements:
+        for message in messages:
+            if message.get("role") != "system":
+                continue
+            content = str(message.get("content") or "")
+            for match in TOOL_DIRECTIVE_RE.finditer(content):
+                prefix = content[max(0, match.start() - 12):match.start()].lower()
+                if "no " in prefix or "not " in prefix:
+                    continue
+                required.append(match.group("tool"))
+
+        if collecting_pipeline_data and any(
+            PIPELINE_COLLECTION_TOOL in str(message.get("content") or "")
+            for message in messages
+        ):
+            required.append(PIPELINE_COLLECTION_TOOL)
+
+    deduped: List[str] = []
+    for name in required:
+        if name and name not in deduped:
+            deduped.append(name)
+    return deduped
+
+
 # =============================================================================
 # AgentConfig
 # =============================================================================
@@ -302,6 +544,14 @@ class _WhatsAppAgentWrapper(AgentWrapper):
     - Inject special event messages for user_authenticated / notify_whatsapp
     """
 
+    _form_context: Any = None
+    _form_context_loaded = False
+    _collection_status_loaded = False
+    _collection_status_value: Optional[bool] = None
+    _active_requirement_response: Optional[Dict[str, Any]] = None
+    _history_available = False
+    _withheld_tools: Optional[set] = None
+
     def _build_system_prompt(self) -> str:
         """Build system prompt, applying template variables to socket context.
 
@@ -310,6 +560,13 @@ class _WhatsAppAgentWrapper(AgentWrapper):
         {bot_name}, {organizacion_name}, etc. unresolved.
         """
         oe = self.orchestration_event
+
+        if is_platform_base_assistant(oe):
+            return _with_tenant_mcp_system_guard(
+                apply_template_variables(
+                    PLATFORM_BASE_ASSISTANT_PROMPT, get_whatsapp_prompt_data(oe)
+                )
+            )
 
         if self.config.socket_name:
             socket_prompt = self._fetch_socket_context()
@@ -323,7 +580,10 @@ class _WhatsAppAgentWrapper(AgentWrapper):
         return _with_tenant_mcp_system_guard(build_whatsapp_system_prompt(oe))
 
     def _call_llm(
-        self, messages: List[Dict[str, Any]], force_tool_call: bool = True,
+        self,
+        messages: List[Dict[str, Any]],
+        force_tool_call: bool = True,
+        tool_schemas: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Call the LLM with WhatsApp-specific metadata and optional tool enforcement.
 
@@ -332,16 +592,26 @@ class _WhatsAppAgentWrapper(AgentWrapper):
             force_tool_call: When True and tools are available, sets
                 tool_choice="required" to ensure the model responds with a
                 tool call. Set to False for notify_whatsapp direct responses.
+            tool_schemas: Final tool schemas for this turn. When omitted, they
+                are derived from the current event.
         """
         temperature = 1.0 if self.model.startswith("gpt-5") else 0.7
+        if tool_schemas is None:
+            tool_schemas = self._tools_for_current_event()
 
         extra_kwargs: Dict[str, Any] = {}
-        if force_tool_call and self.function_schemas:
-            extra_kwargs["tool_choice"] = "required"
+        if force_tool_call and tool_schemas:
+            if self.orchestration_event.event_type == "message_to_whatsapp_agent":
+                extra_kwargs["tool_choice"] = {
+                    "type": "function",
+                    "function": {"name": "WhatsappAlUsuarioFn"},
+                }
+            else:
+                extra_kwargs["tool_choice"] = "required"
 
         response = self.llm_client.chat(
             messages=messages,
-            tools=self.function_schemas if self.function_schemas else None,
+            tools=tool_schemas if tool_schemas else None,
             temperature=temperature,
             caller_function="whatsapp_agent.get_response",
             metadata={
@@ -357,8 +627,62 @@ class _WhatsAppAgentWrapper(AgentWrapper):
 
         return response
 
-    def _is_collecting_pipeline_data(self) -> bool:
-        """Check if the session is in collecting_pipeline_data status."""
+    def _filter_pipeline_conditional(
+        self,
+        equipped_functions: List[Dict[str, Any]],
+        has_active_pipeline: Optional[bool] = None,
+        **kwargs: Any,
+    ) -> List[Dict[str, Any]]:
+        """Keep pipeline tools when active pipeline context is in extra_params.
+
+        Foundation's default filter only checks ``orchestration_event.pipeline_id``
+        (and, as of the ``has_active_pipeline`` kwarg, the API's own session-context
+        decision). Collection continuations commonly carry the active pipeline id in
+        ``extra_params`` instead, so filtering solely on those signals can drop
+        SendPipelineDataFn before canonical form filtering can run. ``**kwargs``
+        absorbs any future signals the base class starts passing so a base-class
+        signature change doesn't crash this override again.
+
+        Runs during ``AgentWrapper.__init__`` (via ``_fetch_equipped_functions``),
+        before ``self.function_schemas`` even exists — any ``is_pipeline_conditional``
+        tool the base class strips here (e.g. EnviarMensajeAlRequerimientoFn with no
+        active pipeline) is gone from ``function_schemas`` for the rest of the
+        request, so this is the only place that can ever record it as withheld.
+        """
+        extra_params = self.orchestration_event.extra_params or {}
+        pipeline_id = (
+            getattr(self.orchestration_event, "pipeline_id", None)
+            or extra_params.get("pipeline_id")
+            or extra_params.get("pipeline_uuid")
+        )
+        if pipeline_id or extra_params.get("collecting_pipeline_data_gate"):
+            result = equipped_functions
+        else:
+            result = super()._filter_pipeline_conditional(
+                equipped_functions, has_active_pipeline=has_active_pipeline, **kwargs
+            )
+        _record_withheld(self, equipped_functions, result)
+        return result
+
+    def _tools_for_current_event(self) -> List[Dict[str, Any]]:
+        """Return only safe, canonical tools while collecting pipeline data.
+
+        Any tool present in ``self.function_schemas`` but absent from the
+        returned list is recorded on ``_withheld_tools`` (via the single
+        ``_record_withheld`` call below) so ``_missing_required_directive_tools``
+        never flags a directive requirement this method just deliberately
+        refused to equip — regardless of which branch of ``_select_tools_for_event``
+        did the refusing.
+        """
+        result = _select_tools_for_event(self)
+        _record_withheld(self, self.function_schemas, result)
+        return result
+
+    def _collection_status(self) -> Optional[bool]:
+        """Return True/False when confirmed, or None on status lookup failure."""
+        if self._collection_status_loaded:
+            return self._collection_status_value
+        self._collection_status_loaded = True
         try:
             response = orchestrator_api_manager.call(
                 "get_active_requirement_for_os",
@@ -366,9 +690,70 @@ class _WhatsAppAgentWrapper(AgentWrapper):
                 access_token=self.orchestration_event.access_token,
                 organization_id=self.orchestration_event.organization.organization_id,
             )
-            return response.get("session_status") == "collecting_pipeline_data"
-        except Exception:
-            return False
+            if not isinstance(response, dict) or response.get("success") is False or response.get("error"):
+                raise ValueError("Malformed collection-status response")
+            session_status = response.get("session_status")
+            if not isinstance(session_status, str):
+                raise ValueError(f"Malformed session_status field: {session_status!r}")
+        except Exception as exc:
+            logger.error("Failed to determine collection status: %s", exc)
+            self._collection_status_value = None
+            return self._collection_status_value
+
+        if session_status not in RECOGNIZED_SESSION_STATUSES:
+            # Any status string chask_api reports is, by definition, not the
+            # "collecting_pipeline_data" state we gate on below. Fail open to
+            # "not collecting" instead of indeterminate so a newly introduced
+            # status can never strip SendPipelineDataFn and deadlock the agent.
+            logger.warning(
+                "Unrecognized session status %r; treating as not collecting", session_status
+            )
+        self._active_requirement_response = response
+        self._collection_status_value = session_status == "collecting_pipeline_data"
+        return self._collection_status_value
+
+    def _is_collecting_pipeline_data(self) -> bool:
+        return self._collection_status() is True
+
+    def _get_form_context(self):
+        """Fetch and cache the active pipeline's canonical form schema."""
+        if self._form_context_loaded:
+            return self._form_context
+        self._form_context_loaded = True
+        try:
+            if self._collection_status() is not True:
+                return None
+            active = self._active_requirement_response or {}
+            pipeline_id = (active.get("active_pipeline") or {}).get("id")
+            if not pipeline_id:
+                return None
+            self._ensure_get_required_data_form_registered()
+            form = pipeline_api_manager.call(
+                "get_required_data_form",
+                pipeline_id=pipeline_id,
+                orchestration_session_uuid=self.orchestration_event.orchestration_session_uuid,
+                access_token=self.orchestration_event.access_token,
+                organization_id=self.orchestration_event.organization.organization_id,
+            )
+            self._form_context = parse_form_context(active, form)
+        except Exception as exc:
+            logger.error("Failed to load canonical pipeline form: %s", exc)
+            self._form_context = None
+        return self._form_context
+
+    @staticmethod
+    def _ensure_get_required_data_form_registered() -> None:
+        if "get_required_data_form" in getattr(pipeline_api_manager, "endpoints", {}):
+            return
+
+        @pipeline_api_manager.register("get_required_data_form", "get-required-data-form", method="GET")
+        def get_required_data_form(*, pipeline_id: str, orchestration_session_uuid: str):
+            return {
+                "params": {
+                    "pipeline_id": pipeline_id,
+                    "orchestration_session_uuid": orchestration_session_uuid,
+                }
+            }
 
     def _get_conversation_history_for_tools(self) -> List[Dict[str, Any]]:
         """Use WhatsApp-formatted history for tenant MCP preflight discovery."""
@@ -379,6 +764,10 @@ class _WhatsAppAgentWrapper(AgentWrapper):
     def _prepare_messages(self) -> List[Dict[str, Any]]:
         system_prompt = self._build_system_prompt()
         conversation_history = self._build_whatsapp_conversation_history()
+        collecting_pipeline_data = (
+            not is_platform_base_assistant(self.orchestration_event)
+            and self._is_collecting_pipeline_data()
+        )
         current_extra = self.orchestration_event.extra_params or {}
         pause_block = current_extra.get("pause_block")
         pause_source = "current_event"
@@ -389,7 +778,11 @@ class _WhatsAppAgentWrapper(AgentWrapper):
         pause_block_message = _build_pause_block_system_message(pause_block)
 
         # Operator reminder
-        if hasattr(self, "_raw_events") and _should_inject_operator_reminder(self._raw_events):
+        if (
+            not collecting_pipeline_data
+            and hasattr(self, "_raw_events")
+            and _should_inject_operator_reminder(self._raw_events)
+        ):
             conversation_history.append({"role": "system", "content": OPERATOR_REMINDER_TEXT})
             logger.info("Injected operator reminder")
 
@@ -399,13 +792,31 @@ class _WhatsAppAgentWrapper(AgentWrapper):
             conversation_history.append(
                 {"role": "system", "content": self.orchestration_event.prompt}
             )
+        elif event_type == "message_to_whatsapp_agent":
+            conversation_history.append(
+                {"role": "system", "content": OPERATOR_WHATSAPP_DIRECTIVE}
+            )
 
         messages: List[Dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         messages.extend(conversation_history)
 
         # Pipeline collection reminder (appended as last message)
-        if self._is_collecting_pipeline_data():
-            reminder = {"role": "system", "content": PIPELINE_COLLECTION_REMINDER}
+        if collecting_pipeline_data:
+            context = self._get_form_context()
+            contract = (
+                build_collection_directive(
+                    context,
+                    getattr(self, "_raw_events", []),
+                    "received_whatsapp_message",
+                    remedy_recovery=_is_collection_remedy_recovery(getattr(self, "_raw_events", [])),
+                )
+                if context is not None
+                else "El formulario canónico no está disponible. No envíes datos ni inventes campos."
+            )
+            reminder = {
+                "role": "system",
+                "content": f"{PIPELINE_COLLECTION_REMINDER}\n{contract}",
+            }
             messages.append(reminder)
             logger.info("Injected pipeline collection reminder")
 
@@ -430,7 +841,12 @@ class _WhatsAppAgentWrapper(AgentWrapper):
                 organization_id=self.orchestration_event.organization.organization_id,
             )
 
-            orchestration_events = response.get("orchestration_events", [])
+            if not isinstance(response, dict) or response.get("success") is False or response.get("error"):
+                raise ValueError("Malformed event-history response")
+            orchestration_events = response.get("orchestration_events")
+            if not isinstance(orchestration_events, list):
+                raise ValueError("Event history is missing or malformed")
+            self._history_available = True
             logger.info(f"Retrieved {len(orchestration_events)} orchestration events")
 
             # Store raw events for operator reminder check
@@ -453,6 +869,8 @@ class _WhatsAppAgentWrapper(AgentWrapper):
             )
 
         except Exception as e:
+            self._history_available = False
+            self._raw_events = []
             logger.error(f"Failed to build WhatsApp conversation history: {e}")
             return []
 
@@ -504,7 +922,25 @@ class FunctionBackend(AgentFunctionBackend):
             if self.orchestration_event.event_type == "notify_whatsapp":
                 return self._handle_notify_whatsapp(agent)
 
-            response_message = agent.get_response()
+            messages = agent._prepare_messages()
+            collecting_pipeline_data = (
+                not is_platform_base_assistant(self.orchestration_event)
+                and agent._is_collecting_pipeline_data()
+            )
+            final_tool_schemas = agent._tools_for_current_event()
+            missing_required_tools = self._missing_required_directive_tools(
+                final_tool_schemas,
+                messages,
+                collecting_pipeline_data=collecting_pipeline_data,
+                withheld_tools=getattr(agent, "_withheld_tools", None),
+            )
+            if missing_required_tools:
+                return self._emit_missing_required_tool_failure(
+                    missing_required_tools,
+                )
+
+            response = agent._call_llm(messages, tool_schemas=final_tool_schemas)
+            response_message = agent._process_llm_response(response)
 
             if response_message == "requested_orchestrator_assistance":
                 self.response_event_sent = True
@@ -521,6 +957,119 @@ class FunctionBackend(AgentFunctionBackend):
         finally:
             if agent:
                 agent.shutdown()
+
+    def _missing_required_directive_tools(
+        self,
+        final_tool_schemas: List[Dict[str, Any]],
+        messages: List[Dict[str, Any]],
+        *,
+        collecting_pipeline_data: bool,
+        withheld_tools: Optional[set] = None,
+    ) -> List[str]:
+        """Tools the directive requires but that were not equipped.
+
+        Deliberately withheld tools (``withheld_tools``) are excluded from
+        the result — a tool a guard already refused to equip is never
+        re-flagged as missing.
+        """
+        required_tools = _directive_required_tools(
+            self.orchestration_event,
+            messages,
+            collecting_pipeline_data=collecting_pipeline_data,
+        )
+        if not required_tools:
+            return []
+
+        withheld_tools = withheld_tools or set()
+        equipped_tools = _equipped_tool_names(final_tool_schemas)
+        return [
+            tool
+            for tool in required_tools
+            if tool not in equipped_tools and tool not in withheld_tools
+        ]
+
+    def _emit_missing_required_tool_failure(
+        self,
+        missing_tools: List[str],
+    ) -> str:
+        message = (
+            "Directive required tools that were not equipped: "
+            f"{', '.join(missing_tools)}"
+        )
+        self._send_function_call_async_error(
+            message,
+            error_type="directive_required_tool_missing",
+            extra_params={
+                "missing_required_tools": missing_tools,
+                "required_tools_validation": "failed",
+            },
+        )
+        return message
+
+    def _send_function_call_async_error(
+        self,
+        message: str,
+        *,
+        error_type: str,
+        extra_params: Dict[str, Any],
+    ) -> None:
+        if self.response_event_sent:
+            logger.warning("[DUPLICATE_GUARD] Failure response already sent, skipping")
+            return
+
+        oe = self.orchestration_event
+        failure_extra = {
+            "is_error": True,
+            "error_type": error_type,
+            "original_source": "agent",
+            "source_event_type": oe.event_type,
+            **extra_params,
+        }
+
+        evolve_response = orchestrator_api_manager.call(
+            "evolve_event",
+            parent_event_uuid=str(oe.event_id),
+            event_type="function_call_async_error",
+            source="agent",
+            target="orchestrator",
+            prompt=message,
+            extra_params=failure_extra,
+            access_token=oe.access_token,
+            organization_id=oe.organization.organization_id,
+        )
+
+        status_code = evolve_response.get("status_code")
+        if status_code and status_code not in (200, 201):
+            error_msg = evolve_response.get("error", "Unknown error")
+            raise Exception(f"Failed to evolve directive tool failure: {error_msg}")
+
+        evolved_uuid = evolve_response.get("uuid")
+        if not evolved_uuid:
+            raise Exception("API response missing uuid for directive tool failure")
+
+        failure_event = oe.model_copy(deep=True)
+        failure_event.event_id = evolved_uuid
+        failure_event.event_type = "function_call_async_error"
+        failure_event.source = "agent"
+        failure_event.target = "orchestrator"
+        failure_event.prompt = message
+        failure_event.extra_params = failure_extra
+
+        orchestrator_api_manager.call(
+            "forward_oe_to_kafka",
+            orchestration_event=failure_event.model_dump(),
+            topic="orchestrator",
+            access_token=oe.access_token,
+            organization_id=oe.organization.organization_id,
+        )
+        self.response_event_sent = True
+        logger.error(
+            "directive_required_tool_missing",
+            extra={
+                "event_id": str(oe.event_id),
+                "missing_required_tools": extra_params.get("missing_required_tools"),
+            },
+        )
 
     def _handle_notify_whatsapp(self, agent: _WhatsAppAgentWrapper) -> str:
         """Handle notify_whatsapp events with a direct LLM response (no tools)."""
