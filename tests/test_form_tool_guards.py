@@ -141,6 +141,24 @@ def test_status_none_context_none_and_history_unavailable_mark_withheld(monkeypa
     assert history_unavailable_wrapper._withheld_tools == {"SendPipelineDataFn"}
 
 
+def test_collecting_keeps_whatsapp_send_tool_with_canonical_submit_tool(monkeypatch):
+    monkeypatch.setattr(function_logic, "can_resubmit", lambda *a, **k: True)
+    wrapper = _collecting_wrapper()
+
+    tools = function_logic._WhatsAppAgentWrapper._tools_for_current_event(wrapper)
+
+    assert [tool["function"]["name"] for tool in tools] == [
+        "WhatsappAlUsuarioFn",
+        "SendPipelineDataFn",
+    ]
+    submit_tool = tools[1]["function"]
+    assert submit_tool["parameters"]["required"] == [
+        "pipeline_id",
+        "schema_version",
+        "data",
+    ]
+
+
 def test_message_to_whatsapp_agent_empty_toolset_falls_back_without_send_pipeline():
     wrapper = SimpleNamespace(
         orchestration_event=SimpleNamespace(event_type="message_to_whatsapp_agent", extra_params={}),
