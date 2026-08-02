@@ -42,9 +42,9 @@ def test_collecting_whatsapp_uses_same_exact_canonical_envelope():
     tools = function_logic._WhatsAppAgentWrapper._tools_for_current_event(wrapper)
 
     assert [tool["function"]["name"] for tool in tools] == [
-        "SendPipelineDataFn"
+        "WhatsappAlUsuarioFn", "SendPipelineDataFn"
     ]
-    params = tools[0]["function"]["parameters"]
+    params = tools[1]["function"]["parameters"]
     assert params["additionalProperties"] is False
     assert params["properties"]["pipeline_id"]["const"] == "77457"
     assert params["properties"]["schema_version"]["const"] == "77457-v2"

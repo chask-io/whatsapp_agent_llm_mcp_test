@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 from test_auth_rematch_system_prompt import function_logic
+from backend.form_tool_contract import FormContext
 
 
 def _tool(name):
@@ -150,7 +151,7 @@ def test_collecting_keeps_whatsapp_send_tool_with_canonical_submit_tool(monkeypa
             _tool("EnviarMensajeAlRequerimientoFn"),
             _tool("TenantMcpFn"),
         ],
-        _get_form_context=lambda: function_logic.FormContext(
+        _get_form_context=lambda: FormContext(
             pipeline_id="pipeline",
             schema_version="v1",
             fields=[{"field_id": "name", "label": "Name", "type": "text"}],
