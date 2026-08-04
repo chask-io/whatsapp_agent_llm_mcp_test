@@ -209,6 +209,25 @@ def test_without_auth_rematch_marker_directive_is_absent():
     assert build_auth_rematch_directive_text(event) is None
 
 
+def test_base_prompt_guides_authoritative_complete_inbound_start():
+    prompt = whatsapp_prompt_builder._load_prompt_template()
+
+    assert (
+        "Si el mensaje entrante contiene información autoritativa y suficiente "
+        "para iniciar un requerimiento, llama inmediatamente a "
+        "IniciarRequerimientoFn"
+    ) in prompt
+    assert (
+        "Si el mensaje entrante está incompleto o es ambiguo, solicita la "
+        "información faltante al usuario con WhatsappAlUsuarioFn"
+    ) in prompt
+    assert (
+        "Usa SendPipelineDataFn solo para completar o actualizar datos de un "
+        "requerimiento activo; no la uses para iniciar uno nuevo."
+    ) in prompt
+    assert "SKU" not in prompt
+
+
 def test_pause_block_system_message_includes_actual_values_and_omits_nulls():
     message = function_logic._build_pause_block_system_message({
         "reason": "faltan datos",
