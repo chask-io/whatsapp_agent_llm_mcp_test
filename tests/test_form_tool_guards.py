@@ -38,6 +38,7 @@ def test_operator_directive_exposes_and_forces_only_whatsapp_user_tool():
         ],
         model="gpt-5.1",
         llm_client=client,
+        _collection_status=lambda: False,
     )
     wrapper._tools_for_current_event = lambda: function_logic._WhatsAppAgentWrapper._tools_for_current_event(wrapper)
 
@@ -51,6 +52,49 @@ def test_operator_directive_exposes_and_forces_only_whatsapp_user_tool():
         "function": {"name": "WhatsappAlUsuarioFn"},
     }
 
+
+def test_message_to_whatsapp_agent_uses_collection_tools_for_active_user_reply(monkeypatch):
+    class Client:
+        def chat(self, **kwargs):
+            self.kwargs = kwargs
+            return {"success": True, "content": "", "tool_calls": []}
+
+    client = Client()
+    wrapper = SimpleNamespace(
+        orchestration_event=SimpleNamespace(
+            event_type="message_to_whatsapp_agent", extra_params={}
+        ),
+        function_schemas=[
+            _tool("WhatsappAlUsuarioFn"),
+            _tool("SendPipelineDataFn"),
+            _tool("EnviarMensajeAlRequerimientoFn"),
+        ],
+        model="gpt-5.1",
+        llm_client=client,
+        _collection_status=lambda: True,
+        _get_form_context=lambda: FormContext(
+            pipeline_id="90351",
+            schema_version="schema-1",
+            fields=[{"field_id": "sku_resolution", "label": "SKU", "type": "text"}],
+            state={"missing": [{"field_id": "sku_resolution"}], "invalid": []},
+        ),
+        _history_available=True,
+        _raw_events=[],
+    )
+    wrapper._tools_for_current_event = lambda: (
+        function_logic._WhatsAppAgentWrapper._tools_for_current_event(wrapper)
+    )
+    monkeypatch.setattr(function_logic, "can_resubmit", lambda *args, **kwargs: True)
+
+    function_logic._WhatsAppAgentWrapper._call_llm(
+        wrapper, [{"role": "user", "content": "remove"}]
+    )
+
+    assert [tool["function"]["name"] for tool in client.kwargs["tools"]] == [
+        "WhatsappAlUsuarioFn",
+        "SendPipelineDataFn",
+    ]
+    assert client.kwargs["tool_choice"] == "required"
 
 def _status_wrapper():
     return SimpleNamespace(
@@ -177,6 +221,7 @@ def test_message_to_whatsapp_agent_empty_toolset_falls_back_without_send_pipelin
     wrapper = SimpleNamespace(
         orchestration_event=SimpleNamespace(event_type="message_to_whatsapp_agent", extra_params={}),
         function_schemas=[_tool("SendPipelineDataFn"), _tool("OtherToolFn")],
+        _collection_status=lambda: False,
     )
     tools = function_logic._WhatsAppAgentWrapper._tools_for_current_event(wrapper)
     assert tools == [_tool("OtherToolFn")]
