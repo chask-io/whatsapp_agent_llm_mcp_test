@@ -381,7 +381,11 @@ def _select_tools_for_event(agent: Any) -> List[Dict[str, Any]]:
     so it stays call-compatible with the ``SimpleNamespace``-based unit tests
     that invoke ``_tools_for_current_event`` unbound.
     """
-    if agent.orchestration_event.event_type == "message_to_whatsapp_agent":
+    status = agent._collection_status()
+    if (
+        agent.orchestration_event.event_type == "message_to_whatsapp_agent"
+        and status is not True
+    ):
         tools = _filter_whatsapp_send_tools(agent.function_schemas)
         if not tools:
             # Previously an uncaught RuntimeError propagating out of
@@ -398,7 +402,6 @@ def _select_tools_for_event(agent: Any) -> List[Dict[str, Any]]:
     if is_platform_base_assistant(agent.orchestration_event):
         return agent.function_schemas
 
-    status = agent._collection_status()
     if status is False:
         return agent.function_schemas
     tools = _filter_pipeline_collection_tools(agent.function_schemas)
@@ -591,7 +594,11 @@ class _WhatsAppAgentWrapper(AgentWrapper):
 
         extra_kwargs: Dict[str, Any] = {}
         if force_tool_call and tool_schemas:
-            if self.orchestration_event.event_type == "message_to_whatsapp_agent":
+            is_outbound_directive = (
+                self.orchestration_event.event_type == "message_to_whatsapp_agent"
+                and self._collection_status() is not True
+            )
+            if is_outbound_directive:
                 extra_kwargs["tool_choice"] = {
                     "type": "function",
                     "function": {"name": "WhatsappAlUsuarioFn"},
