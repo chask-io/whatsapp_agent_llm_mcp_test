@@ -99,9 +99,20 @@ WHATSAPP_SEND_TOOL_NAMES = {"WhatsappAlUsuarioFn"}
 # used to cause (a session in an unlisted status permanently lost
 # SendPipelineDataFn and could never recover).
 RECOGNIZED_SESSION_STATUSES = {
-    "active", "completed", "closed", "obtaining_data", "creating_pipeline",
-    "collecting_pipeline_data", "executing_pipeline", "paused", "failed", "timed_out",
-    "paused_error_loop", "created", "canceled", "cancelled",
+    "active",
+    "completed",
+    "closed",
+    "obtaining_data",
+    "creating_pipeline",
+    "collecting_pipeline_data",
+    "executing_pipeline",
+    "paused",
+    "failed",
+    "timed_out",
+    "paused_error_loop",
+    "created",
+    "canceled",
+    "cancelled",
 }
 OPERATOR_WHATSAPP_DIRECTIVE = (
     "Esta instrucción viene del operador para responder al usuario por WhatsApp. "
@@ -119,10 +130,14 @@ def _with_tenant_mcp_system_guard(prompt: str) -> str:
 def _control_plane_api_base_url() -> str:
     """Return the chask_api /api/v2 base URL with an explicit scheme."""
     base_url = (
-        os.getenv("CHASK_API_BASE_URL")
-        or os.getenv("BASE_DOMAIN")
-        or "https://app.chask.io"
-    ).strip().rstrip("/")
+        (
+            os.getenv("CHASK_API_BASE_URL")
+            or os.getenv("BASE_DOMAIN")
+            or "https://app.chask.io"
+        )
+        .strip()
+        .rstrip("/")
+    )
     if "://" not in base_url:
         base_url = f"https://{base_url}"
     if not base_url.endswith("/api/v2"):
@@ -130,10 +145,13 @@ def _control_plane_api_base_url() -> str:
     return base_url
 
 
-def _filter_pipeline_collection_tools(schemas: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _filter_pipeline_collection_tools(
+    schemas: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
     """Keep only tools that are safe while collecting pipeline data."""
     return [
-        schema for schema in schemas
+        schema
+        for schema in schemas
         if _tool_name_from_schema(schema) in PIPELINE_COLLECTION_TOOL_NAMES
     ]
 
@@ -146,9 +164,16 @@ def _filter_send_pipeline_tools(schemas: List[Dict[str, Any]]) -> List[Dict[str,
         if _tool_name_from_schema(schema) == "SendPipelineDataFn"
     ]
 
+
 def _filter_whatsapp_send_tools(schemas: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Keep only the user-facing WhatsApp send tool."""
-    return [schema for schema in schemas if _tool_name_from_schema(schema) in WHATSAPP_SEND_TOOL_NAMES]
+    return [
+        schema
+        for schema in schemas
+        if _tool_name_from_schema(schema) in WHATSAPP_SEND_TOOL_NAMES
+    ]
+
+
 PLATFORM_BASE_ASSISTANT_PROMPT = (
     "Eres el asistente base de WhatsApp de la plataforma Chask, atendiendo a {bot_name}.\n\n"
     "El usuario es {user_data} de la organización {organizacion_name}.\n\n"
@@ -381,7 +406,11 @@ def _select_tools_for_event(agent: Any) -> List[Dict[str, Any]]:
     so it stays call-compatible with the ``SimpleNamespace``-based unit tests
     that invoke ``_tools_for_current_event`` unbound.
     """
-    if agent.orchestration_event.event_type == "message_to_whatsapp_agent":
+    status = agent._collection_status()
+    if (
+        agent.orchestration_event.event_type == "message_to_whatsapp_agent"
+        and status is not True
+    ):
         tools = _filter_whatsapp_send_tools(agent.function_schemas)
         if not tools:
             # Previously an uncaught RuntimeError propagating out of
@@ -398,7 +427,6 @@ def _select_tools_for_event(agent: Any) -> List[Dict[str, Any]]:
     if is_platform_base_assistant(agent.orchestration_event):
         return agent.function_schemas
 
-    status = agent._collection_status()
     if status is False:
         return agent.function_schemas
     tools = _filter_pipeline_collection_tools(agent.function_schemas)
@@ -525,6 +553,7 @@ WHATSAPP_CONFIG = AgentConfig(
 # Custom AgentWrapper
 # =============================================================================
 
+
 class _WhatsAppAgentWrapper(AgentWrapper):
     """AgentWrapper subclass with WhatsApp-specific message preparation.
 
@@ -591,7 +620,11 @@ class _WhatsAppAgentWrapper(AgentWrapper):
 
         extra_kwargs: Dict[str, Any] = {}
         if force_tool_call and tool_schemas:
-            if self.orchestration_event.event_type == "message_to_whatsapp_agent":
+            is_outbound_directive = (
+                self.orchestration_event.event_type == "message_to_whatsapp_agent"
+                and self._collection_status() is not True
+            )
+            if is_outbound_directive:
                 extra_kwargs["tool_choice"] = {
                     "type": "function",
                     "function": {"name": "WhatsappAlUsuarioFn"},
@@ -680,7 +713,11 @@ class _WhatsAppAgentWrapper(AgentWrapper):
                 access_token=self.orchestration_event.access_token,
                 organization_id=self.orchestration_event.organization.organization_id,
             )
-            if not isinstance(response, dict) or response.get("success") is False or response.get("error"):
+            if (
+                not isinstance(response, dict)
+                or response.get("success") is False
+                or response.get("error")
+            ):
                 raise ValueError("Malformed collection-status response")
             session_status = response.get("session_status")
             if not isinstance(session_status, str):
@@ -696,7 +733,8 @@ class _WhatsAppAgentWrapper(AgentWrapper):
             # "not collecting" instead of indeterminate so a newly introduced
             # status can never strip SendPipelineDataFn and deadlock the agent.
             logger.warning(
-                "Unrecognized session status %r; treating as not collecting", session_status
+                "Unrecognized session status %r; treating as not collecting",
+                session_status,
             )
         self._active_requirement_response = response
         self._collection_status_value = session_status == "collecting_pipeline_data"
@@ -728,10 +766,15 @@ class _WhatsAppAgentWrapper(AgentWrapper):
                 orchestration_session_uuid=session_uuid,
                 **request_auth,
             )
-            if isinstance(runtime_request, dict) and runtime_request.get("active") is True:
+            if (
+                isinstance(runtime_request, dict)
+                and runtime_request.get("active") is True
+            ):
                 request_uuid = runtime_request.get("required_data_request_uuid")
                 if not request_uuid:
-                    raise ValueError("Active runtime required-data request UUID is unavailable")
+                    raise ValueError(
+                        "Active runtime required-data request UUID is unavailable"
+                    )
                 form = pipeline_api_manager.call(
                     "get_runtime_required_data_form",
                     required_data_request_uuid=request_uuid,
@@ -757,8 +800,12 @@ class _WhatsAppAgentWrapper(AgentWrapper):
         if "get_required_data_form" in getattr(pipeline_api_manager, "endpoints", {}):
             return
 
-        @pipeline_api_manager.register("get_required_data_form", "get-required-data-form", method="GET")
-        def get_required_data_form(*, pipeline_id: str, orchestration_session_uuid: str):
+        @pipeline_api_manager.register(
+            "get_required_data_form", "get-required-data-form", method="GET"
+        )
+        def get_required_data_form(
+            *, pipeline_id: str, orchestration_session_uuid: str
+        ):
             return {
                 "params": {
                     "pipeline_id": pipeline_id,
@@ -770,15 +817,21 @@ class _WhatsAppAgentWrapper(AgentWrapper):
     def _ensure_runtime_required_data_form_registered() -> None:
         endpoints = getattr(pipeline_api_manager, "endpoints", {})
         if "get_active_runtime_required_data_request" not in endpoints:
+
             @pipeline_api_manager.register(
                 "get_active_runtime_required_data_request",
                 "get-active-runtime-required-data-request",
                 method="GET",
             )
-            def get_active_runtime_required_data_request(*, orchestration_session_uuid: str):
-                return {"params": {"orchestration_session_uuid": orchestration_session_uuid}}
+            def get_active_runtime_required_data_request(
+                *, orchestration_session_uuid: str
+            ):
+                return {
+                    "params": {"orchestration_session_uuid": orchestration_session_uuid}
+                }
 
         if "get_runtime_required_data_form" not in endpoints:
+
             @pipeline_api_manager.register(
                 "get_runtime_required_data_form",
                 "get-runtime-required-data-form",
@@ -797,7 +850,9 @@ class _WhatsAppAgentWrapper(AgentWrapper):
     def _get_conversation_history_for_tools(self) -> List[Dict[str, Any]]:
         """Use WhatsApp-formatted history for tenant MCP preflight discovery."""
         if self._conversation_history_cache is None:
-            self._conversation_history_cache = self._build_whatsapp_conversation_history()
+            self._conversation_history_cache = (
+                self._build_whatsapp_conversation_history()
+            )
         return self._conversation_history_cache
 
     def _prepare_messages(self) -> List[Dict[str, Any]]:
@@ -811,7 +866,9 @@ class _WhatsAppAgentWrapper(AgentWrapper):
         pause_block = current_extra.get("pause_block")
         pause_source = "current_event"
         if not isinstance(pause_block, dict):
-            pause_block = _extract_pause_block_from_events(getattr(self, "_raw_events", []))
+            pause_block = _extract_pause_block_from_events(
+                getattr(self, "_raw_events", [])
+            )
             pause_source = "event_history"
 
         pause_block_message = _build_pause_block_system_message(pause_block)
@@ -822,7 +879,9 @@ class _WhatsAppAgentWrapper(AgentWrapper):
             and hasattr(self, "_raw_events")
             and _should_inject_operator_reminder(self._raw_events)
         ):
-            conversation_history.append({"role": "system", "content": OPERATOR_REMINDER_TEXT})
+            conversation_history.append(
+                {"role": "system", "content": OPERATOR_REMINDER_TEXT}
+            )
             logger.info("Injected operator reminder")
 
         # Special trigger events
@@ -847,7 +906,9 @@ class _WhatsAppAgentWrapper(AgentWrapper):
                     context,
                     getattr(self, "_raw_events", []),
                     "received_whatsapp_message",
-                    remedy_recovery=_is_collection_remedy_recovery(getattr(self, "_raw_events", [])),
+                    remedy_recovery=_is_collection_remedy_recovery(
+                        getattr(self, "_raw_events", [])
+                    ),
                 )
                 if context is not None
                 else "El formulario canónico no está disponible. No envíes datos ni inventes campos."
@@ -859,7 +920,9 @@ class _WhatsAppAgentWrapper(AgentWrapper):
             messages.append(reminder)
             logger.info("Injected pipeline collection reminder")
 
-        auth_rematch_directive = build_auth_rematch_directive_text(self.orchestration_event)
+        auth_rematch_directive = build_auth_rematch_directive_text(
+            self.orchestration_event
+        )
         if auth_rematch_directive:
             messages.append({"role": "system", "content": auth_rematch_directive})
             logger.info("Injected auth_rematch directive as trailing system message")
@@ -880,7 +943,11 @@ class _WhatsAppAgentWrapper(AgentWrapper):
                 organization_id=self.orchestration_event.organization.organization_id,
             )
 
-            if not isinstance(response, dict) or response.get("success") is False or response.get("error"):
+            if (
+                not isinstance(response, dict)
+                or response.get("success") is False
+                or response.get("error")
+            ):
                 raise ValueError("Malformed event-history response")
             orchestration_events = response.get("orchestration_events")
             if not isinstance(orchestration_events, list):
@@ -897,7 +964,8 @@ class _WhatsAppAgentWrapper(AgentWrapper):
                 channel_map[self.orchestration_event.channel_id] = (0, "whatsapp")
 
             relevant = [
-                evt for evt in orchestration_events
+                evt
+                for evt in orchestration_events
                 if evt.get("event_type") in WHATSAPP_DEFAULT_EVENTS
             ]
 
@@ -917,6 +985,7 @@ class _WhatsAppAgentWrapper(AgentWrapper):
 # =============================================================================
 # FunctionBackend
 # =============================================================================
+
 
 class FunctionBackend(AgentFunctionBackend):
     """WhatsApp agent backend.
@@ -1158,7 +1227,9 @@ class FunctionBackend(AgentFunctionBackend):
             re_invoke_event.target = "orchestrator"
             re_invoke_event.prompt = re_invoke_prompt
             re_invoke_event.event_id = evolve_response.get("uuid", oe.event_id)
-            re_invoke_event.extra_params = evolve_response.get("extra_params", extra_params)
+            re_invoke_event.extra_params = evolve_response.get(
+                "extra_params", extra_params
+            )
 
             orchestrator_api_manager.call(
                 "forward_oe_to_kafka",
@@ -1189,9 +1260,13 @@ class FunctionBackend(AgentFunctionBackend):
         self._forward_to_kafka(oe, evolved_uuid, response_message, extra_params)
 
         self.response_event_sent = True
-        logger.info(f"WhatsApp response sent [evolved from {oe.event_id} -> {evolved_uuid}]")
+        logger.info(
+            f"WhatsApp response sent [evolved from {oe.event_id} -> {evolved_uuid}]"
+        )
 
-    def _get_phone_numbers(self, oe: OrchestrationEvent, conversation_uuid: str) -> Dict[str, Any]:
+    def _get_phone_numbers(
+        self, oe: OrchestrationEvent, conversation_uuid: str
+    ) -> Dict[str, Any]:
         """Get user and agent phone numbers from extra_params or API."""
         original_extra = oe.extra_params or {}
         user_phone = original_extra.get("user_phone_number")
@@ -1228,7 +1303,10 @@ class FunctionBackend(AgentFunctionBackend):
         }
 
     def _evolve_response_event(
-        self, oe: OrchestrationEvent, response_message: str, extra_params: Dict[str, Any]
+        self,
+        oe: OrchestrationEvent,
+        response_message: str,
+        extra_params: Dict[str, Any],
     ) -> str:
         """Evolve the orchestration event and return the new UUID."""
         evolve_response = orchestrator_api_manager.call(
@@ -1245,7 +1323,9 @@ class FunctionBackend(AgentFunctionBackend):
 
         status_code = evolve_response.get("status_code")
         if status_code and status_code not in (200, 201):
-            raise Exception(f"Failed to evolve event: {evolve_response.get('error', 'Unknown')}")
+            raise Exception(
+                f"Failed to evolve event: {evolve_response.get('error', 'Unknown')}"
+            )
 
         evolved_uuid = evolve_response.get("uuid")
         if not evolved_uuid:
@@ -1254,7 +1334,11 @@ class FunctionBackend(AgentFunctionBackend):
         return evolved_uuid
 
     def _forward_to_kafka(
-        self, oe: OrchestrationEvent, evolved_uuid: str, response_message: str, extra_params: Dict[str, Any]
+        self,
+        oe: OrchestrationEvent,
+        evolved_uuid: str,
+        response_message: str,
+        extra_params: Dict[str, Any],
     ) -> None:
         """Forward the response event to Kafka."""
         response_event = oe.model_copy(deep=True)
