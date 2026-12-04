@@ -66,6 +66,36 @@ def test_call_policy_preserves_tools_and_tool_choice():
     assert client.kwargs["reasoning_effort"] == "none"
 
 
+def test_call_policy_provider_prefixed_gpt5_mini_preserves_tool_kwargs():
+    wrapper, client = _wrapper("openai/gpt-5-mini")
+
+    function_logic._WhatsAppAgentWrapper._call_llm(
+        wrapper,
+        [{"role": "system", "content": "x"}],
+        tool_schemas=[_tool()],
+    )
+
+    assert client.kwargs["temperature"] == 1.0
+    assert client.kwargs["reasoning_effort"] == "minimal"
+    assert client.kwargs["tools"] == [_tool()]
+    assert client.kwargs["tool_choice"] == "required"
+
+
+def test_call_policy_bare_gpt5_mini_preserves_tool_kwargs():
+    wrapper, client = _wrapper("gpt-5-mini")
+
+    function_logic._WhatsAppAgentWrapper._call_llm(
+        wrapper,
+        [{"role": "system", "content": "x"}],
+        tool_schemas=[_tool()],
+    )
+
+    assert client.kwargs["temperature"] == 1.0
+    assert client.kwargs["reasoning_effort"] == "minimal"
+    assert client.kwargs["tools"] == [_tool()]
+    assert client.kwargs["tool_choice"] == "required"
+
+
 def test_call_policy_omits_reasoning_for_legacy_model():
     wrapper, client = _wrapper("gpt-4o")
 

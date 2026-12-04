@@ -612,7 +612,7 @@ class _WhatsAppAgentWrapper(AgentWrapper):
         """
         model_family = self.model.lower().strip().rsplit("/", 1)[-1]
         is_gpt6 = model_family.startswith("gpt-6")
-        temperature = 1.0 if self.model.startswith("gpt-5") or is_gpt6 else 0.7
+        temperature = 1.0 if model_family.startswith("gpt-5") or is_gpt6 else 0.7
         if tool_schemas is None:
             tool_schemas = self._tools_for_current_event()
 
