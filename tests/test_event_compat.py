@@ -1,6 +1,7 @@
 """Tests for contact-only WhatsApp event compatibility."""
 
 from copy import deepcopy
+import importlib.util
 import sys
 from pathlib import Path
 
@@ -11,7 +12,13 @@ from chask_foundation.backend.models import OrchestrationEvent
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from backend.event_compat import validate_orchestration_event
+_EVENT_COMPAT_PATH = Path(__file__).resolve().parents[1] / "src/backend/event_compat.py"
+_EVENT_COMPAT_SPEC = importlib.util.spec_from_file_location(
+    "event_compat_under_test", _EVENT_COMPAT_PATH
+)
+_EVENT_COMPAT = importlib.util.module_from_spec(_EVENT_COMPAT_SPEC)
+_EVENT_COMPAT_SPEC.loader.exec_module(_EVENT_COMPAT)
+validate_orchestration_event = _EVENT_COMPAT.validate_orchestration_event
 
 
 def _event(*, customer="absent"):
