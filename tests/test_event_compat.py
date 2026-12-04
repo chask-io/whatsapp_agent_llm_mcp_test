@@ -1,11 +1,16 @@
 """Tests for contact-only WhatsApp event compatibility."""
 
 from copy import deepcopy
+import sys
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
 from chask_foundation.backend.models import OrchestrationEvent
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
 from backend.event_compat import validate_orchestration_event
 
 
