@@ -29,6 +29,7 @@ from api.orchestrator_requests import orchestrator_api_manager
 
 # Import the backend class that contains business logic
 from backend import FunctionBackend
+from backend.event_compat import validate_orchestration_event
 
 # Configure logging
 logger = logging.getLogger()
@@ -62,7 +63,7 @@ def parse_event(event: Dict[str, Any]) -> OrchestrationEvent:
     if not orchestration_event_data:
         raise ValueError("Missing 'orchestration_event' in Lambda event")
 
-    return OrchestrationEvent.model_validate(orchestration_event_data)
+    return validate_orchestration_event(orchestration_event_data, OrchestrationEvent)
 
 
 def notify_agent_available(orchestration_event: OrchestrationEvent) -> None:
