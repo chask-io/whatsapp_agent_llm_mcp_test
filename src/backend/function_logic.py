@@ -91,6 +91,28 @@ TOOL_DIRECTIVE_RE = re.compile(
     re.IGNORECASE,
 )
 WHATSAPP_SEND_TOOL_NAMES = {"WhatsappAlUsuarioFn"}
+
+
+def _reasoning_effort_for_call(model: str, has_tools: bool) -> Optional[str]:
+    """Return a chat/completions-safe reasoning policy for ``model``.
+
+    Reasoning-capable families receive ``reasoning_effort``. Legacy models
+    must omit it. GPT-5 models with tools use the lowest compatible effort.
+    GPT-5-mini requires ``minimal``. GPT-6 is not recognized by LiteLLM 1.80,
+    so it uses ``none`` and the caller allowlists the parameter explicitly.
+    """
+    bare_model = (model or "").rsplit("/", 1)[-1].lower()
+    if bare_model.startswith("gpt-6"):
+        return "none"
+    if not bare_model.startswith(("gpt-5", "o1", "o3", "o4")):
+        return None
+    if has_tools and bare_model.startswith("gpt-5"):
+        if bare_model.startswith("gpt-5-mini"):
+            return "minimal"
+        return "none"
+    return "medium"
+
+
 # Observability allowlist only, NOT a control-flow gate: a status string
 # outside this set still resolves correctly to "not collecting" in
 # _collection_status(), it only additionally logs a warning so we notice
@@ -588,7 +610,9 @@ class _WhatsAppAgentWrapper(AgentWrapper):
             tool_schemas: Final tool schemas for this turn. When omitted, they
                 are derived from the current event.
         """
-        temperature = 1.0 if self.model.startswith("gpt-5") else 0.7
+        model_family = self.model.lower().strip().rsplit("/", 1)[-1]
+        is_gpt6 = model_family.startswith("gpt-6")
+        temperature = 1.0 if self.model.startswith("gpt-5") or is_gpt6 else 0.7
         if tool_schemas is None:
             tool_schemas = self._tools_for_current_event()
 
@@ -605,6 +629,13 @@ class _WhatsAppAgentWrapper(AgentWrapper):
                 }
             else:
                 extra_kwargs["tool_choice"] = "required"
+
+        reasoning_effort = _reasoning_effort_for_call(self.model, bool(tool_schemas))
+        if reasoning_effort is not None:
+            extra_kwargs["reasoning_effort"] = reasoning_effort
+        if is_gpt6:
+            # LiteLLM 1.80 does not know gpt-6 yet. Allow this OpenAI field.
+            extra_kwargs["allowed_openai_params"] = ["reasoning_effort"]
 
         response = self.llm_client.chat(
             messages=messages,

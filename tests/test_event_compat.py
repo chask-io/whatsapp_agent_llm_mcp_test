@@ -1,0 +1,118 @@
+"""Tests for contact-only WhatsApp event compatibility."""
+
+from copy import deepcopy
+
+import pytest
+from pydantic import ValidationError
+
+from chask_foundation.backend.models import OrchestrationEvent
+from backend.event_compat import validate_orchestration_event
+
+
+def _event(*, customer="absent"):
+    payload = {
+        "event_id": "event-1",
+        "event_type": "received_whatsapp_message",
+        "connection_key": "connection-1",
+        "organization": {
+            "organization_id": "org-1",
+            "organization_name": "Transportes Negrete",
+        },
+        "source": "whatsapp",
+        "target": "orchestrator",
+        "prompt": "Hola",
+        "extra_params": {},
+    }
+    if customer != "absent":
+        payload["customer"] = customer
+    return payload
+
+
+def test_null_email_preserves_contact_and_identity_fields():
+    payload = _event(
+        customer={
+            "uuid": "customer-1",
+            "name": "Contacto WhatsApp",
+            "email": None,
+            "phone": "+56900000000",
+        }
+    )
+
+    event = validate_orchestration_event(payload, OrchestrationEvent)
+
+    assert event.customer.email == ""
+    assert event.customer.uuid == "customer-1"
+    assert event.customer.phone == "+56900000000"
+    assert event.organization.organization_id == "org-1"
+
+
+def test_absent_email_preserves_contact_and_absence_truth():
+    event = validate_orchestration_event(
+        _event(
+            customer={
+                "uuid": "customer-1",
+                "name": "Contacto WhatsApp",
+                "phone": "+56900000000",
+            }
+        ),
+        OrchestrationEvent,
+    )
+
+    assert event.customer.email == ""
+    assert event.customer.name == "Contacto WhatsApp"
+
+
+def test_valid_email_passes_through_without_normalization():
+    payload = _event(
+        customer={
+            "uuid": "customer-1",
+            "name": "Contacto",
+            "email": "person@example.com",
+            "phone": "+56900000000",
+        }
+    )
+    original = deepcopy(payload)
+
+    event = validate_orchestration_event(payload, OrchestrationEvent)
+
+    assert event.customer.email == "person@example.com"
+    assert payload == original
+
+
+def test_invalid_email_shaped_string_is_not_faked_or_rewritten():
+    payload = _event(
+        customer={
+            "uuid": "customer-1",
+            "name": "Contacto",
+            "email": "not-an-email",
+            "phone": "+56900000000",
+        }
+    )
+
+    event = validate_orchestration_event(payload, OrchestrationEvent)
+
+    assert event.customer.email == "not-an-email"
+
+
+@pytest.mark.parametrize("email", [123, False, [], {}])
+def test_invalid_non_string_email_is_rejected(email):
+    with pytest.raises(ValidationError):
+        validate_orchestration_event(
+            _event(
+                customer={
+                    "uuid": "customer-1",
+                    "name": "Contacto",
+                    "email": email,
+                    "phone": "+56900000000",
+                }
+            ),
+            OrchestrationEvent,
+        )
+
+
+def test_missing_required_customer_identity_still_fails():
+    with pytest.raises(ValidationError):
+        validate_orchestration_event(
+            _event(customer={"email": None, "phone": "+56900000000"}),
+            OrchestrationEvent,
+        )
