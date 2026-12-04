@@ -26,11 +26,16 @@ class _Customer(BaseModel):
     phone: str | None = None
 
 
+class _Organization(BaseModel):
+    organization_id: str
+    organization_name: str
+
+
 class _Event(BaseModel):
     event_id: str
     event_type: str
     connection_key: str
-    organization: dict
+    organization: _Organization
     customer: _Customer | None = None
     source: str
     target: str | None = None
