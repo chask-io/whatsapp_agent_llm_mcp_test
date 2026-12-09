@@ -550,6 +550,22 @@ WHATSAPP_CONFIG = AgentConfig(
 # Custom AgentWrapper
 # =============================================================================
 
+
+def _has_images(messages: List[Dict[str, Any]]) -> bool:
+    return any(isinstance(message.get("content"), list) for message in messages)
+
+
+def _without_images(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The same messages with each photo reduced to its text part."""
+    plain = []
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, list):
+            text = "\n".join(part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") == "text")
+            message = {**message, "content": text}
+        plain.append(message)
+    return plain
+
 class _WhatsAppAgentWrapper(AgentWrapper):
     """AgentWrapper subclass with WhatsApp-specific message preparation.
 
@@ -637,17 +653,29 @@ class _WhatsAppAgentWrapper(AgentWrapper):
             # LiteLLM 1.80 does not know gpt-6 yet. Allow this OpenAI field.
             extra_kwargs["allowed_openai_params"] = ["reasoning_effort"]
 
-        response = self.llm_client.chat(
-            messages=messages,
-            tools=tool_schemas if tool_schemas else None,
-            temperature=temperature,
-            caller_function="whatsapp_agent.get_response",
-            metadata={
-                "event_type": self.orchestration_event.event_type,
-                "lambda_name": LAMBDA_NAME,
-            },
-            **extra_kwargs,
-        )
+        def _chat(turn_messages: List[Dict[str, Any]]) -> Dict[str, Any]:
+            return self.llm_client.chat(
+                messages=turn_messages,
+                tools=tool_schemas if tool_schemas else None,
+                temperature=temperature,
+                caller_function="whatsapp_agent.get_response",
+                metadata={
+                    "event_type": self.orchestration_event.event_type,
+                    "lambda_name": LAMBDA_NAME,
+                },
+                **extra_kwargs,
+            )
+
+        try:
+            response = _chat(messages)
+        except Exception:
+            if not _has_images(messages):
+                raise
+            response = {"success": False}
+        if not response.get("success", True) and _has_images(messages):
+            # A photo the model could not open must not cost the customer the reply.
+            logger.warning("LLM call with customer photos failed; retrying without them")
+            response = _chat(_without_images(messages))
 
         if not response.get("success", True):
             error_msg = response.get("error", "Unknown LLM error")

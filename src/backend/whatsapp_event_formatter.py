@@ -17,6 +17,7 @@ Key Features:
 import json
 import logging
 import re
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Tuple, Set, Optional, Any, Callable
 
 logger = logging.getLogger(__name__)
@@ -362,6 +363,64 @@ def _format_tenant_mcp_result(
     )
 
 
+
+# The model sees the photos the customer sent, not only that a file arrived.
+# Only recent photos go along: their download link expires after one hour, and
+# an expired link would fail the whole model call. The newest few are enough.
+_IMAGE_URL_KEY = "_chask_image_url"
+_IMAGE_AT_KEY = "_chask_image_at"
+MAX_IMAGES_PER_TURN = 4
+MAX_IMAGE_AGE = timedelta(minutes=45)
+
+
+def _is_image(media_type: Any) -> bool:
+    return isinstance(media_type, str) and media_type.startswith("image")
+
+
+def _has_media(evt: EventDict) -> bool:
+    extra = evt.get("extra_params") or {}
+    return evt.get("event_type") == "received_whatsapp_message" and extra.get("type", "text") not in ("text", "reaction")
+
+
+def _attachment_label(media_type: str, attachments: Any) -> str:
+    """Name the file so the agent can pass it to a tool: "[Archivo adjunto: image/jpeg, archivo <uuid>]"."""
+    file_ids = [
+        str(item.get("file_uuid"))
+        for item in (attachments or [])
+        if isinstance(item, dict) and item.get("file_uuid")
+    ]
+    if not file_ids:
+        return f"[Archivo adjunto: {media_type}]"
+    return f"[Archivo adjunto: {media_type}, archivo {', '.join(file_ids)}]"
+
+
+def _parse_time(value: Any) -> Optional[datetime]:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _attach_recent_images(messages: List[MessageDict]) -> None:
+    """Give the newest recent customer photos to the model; drop the markers from every message."""
+    now = datetime.now(timezone.utc)
+    marked = [message for message in messages if _IMAGE_URL_KEY in message]
+    recent = [
+        message for message in marked
+        if (sent := _parse_time(message.get(_IMAGE_AT_KEY))) is not None and now - sent <= MAX_IMAGE_AGE
+    ][-MAX_IMAGES_PER_TURN:]
+    for message in recent:
+        message["content"] = [
+            {"type": "text", "text": message["content"]},
+            {"type": "image_url", "image_url": {"url": message[_IMAGE_URL_KEY]}},
+        ]
+    for message in marked:
+        message.pop(_IMAGE_URL_KEY, None)
+        message.pop(_IMAGE_AT_KEY, None)
+
 class WhatsAppEventFormatter:
     """Dict-based event formatter with registry-based event handlers.
 
@@ -442,7 +501,9 @@ class WhatsAppEventFormatter:
             # Tool events are exempt — they differentiate via extra_params
             # (call IDs, tool names, args), not prompt text.
             if event_type not in _TOOL_EVENT_TYPES:
-                content_key = (event_type, evt.get("prompt", ""))
+                # Two photos sent without text have the same prompt: keep both.
+                media_id = (evt.get("extra_params") or {}).get("message_id") if _has_media(evt) else None
+                content_key = (event_type, evt.get("prompt", ""), media_id)
                 if content_key in state["processed_content_keys"]:
                     logger.warning(f"Skipping duplicate content for {event_type}: {event_uuid}")
                     continue
@@ -459,6 +520,7 @@ class WhatsAppEventFormatter:
                 output.extend(result)
 
         output.extend(cls._handle_unmatched_calls(state, channel_map or {}))
+        _attach_recent_images(output)
 
         logger.info(f"Formatted {len(output)} messages from {len(sorted_events)} events")
         return output
@@ -809,7 +871,7 @@ class WhatsAppEventFormatter:
             if media_type == "reaction":
                 content = f"[Reacción: {content}]" if content else "[Reacción]"
             elif media_type != "text" and media_url:
-                attachment_label = f"[Archivo adjunto: {media_type}]"
+                attachment_label = _attachment_label(media_type, extra.get("attachments"))
                 content = f"{content}\n{attachment_label}" if content else attachment_label
 
         speaker_name = EVENT_SPEAKER_NAMES.get(event_type)
@@ -817,6 +879,10 @@ class WhatsAppEventFormatter:
         msg: MessageDict = {"role": role, "content": f"{prefix} {content}\n---"}
         if speaker_name:
             msg["name"] = speaker_name
+        if event_type == "received_whatsapp_message" and _is_image(extra.get("type")) and extra.get("url"):
+            # Removed again by _attach_recent_images before the model call.
+            msg[_IMAGE_URL_KEY] = extra["url"]
+            msg[_IMAGE_AT_KEY] = evt.get("created_at", "")
         return msg
 
     @classmethod

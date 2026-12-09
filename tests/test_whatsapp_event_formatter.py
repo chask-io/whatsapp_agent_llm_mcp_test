@@ -297,3 +297,42 @@ def test_regular_tool_response_keeps_original_content():
     assert messages[1]["tool_call_id"] == "call_whatsapp_1"
     assert messages[1]["content"] == "Mensaje enviado correctamente"
     assert "Resultado Tenant MCP" not in messages[1]["content"]
+
+
+def _photo(created_at, message_id, prompt=""):
+    return {
+        "created_at": created_at,
+        "event_id": message_id,
+        "event_type": "received_whatsapp_message",
+        "prompt": prompt,
+        "extra_params": {
+            "message_id": message_id,
+            "type": "image/jpeg",
+            "url": f"https://files.example/{message_id}.jpg",
+            "attachments": [{"file_uuid": f"file-{message_id}", "content_type": "image/jpeg"}],
+        },
+    }
+
+
+def test_recent_customer_photos_reach_the_model_with_their_file_ids():
+    from datetime import datetime, timedelta, timezone
+
+    module = _load_formatter_module()
+    now = datetime.now(timezone.utc)
+    old = (now - timedelta(hours=3)).isoformat()
+    recent = (now - timedelta(minutes=1)).isoformat()
+    messages = module.WhatsAppEventFormatter.format_events([
+        _photo(old, "m-old"),
+        _photo(recent, "m-1"),
+        _photo(recent, "m-2", prompt="la transferencia"),
+    ])
+    assert len(messages) == 3
+    old_message, first, second = messages
+    # An old photo keeps only its label: its download link has expired.
+    assert isinstance(old_message["content"], str)
+    assert "file-m-old" in old_message["content"]
+    for message, file_id in ((first, "file-m-1"), (second, "file-m-2")):
+        text, image = message["content"]
+        assert file_id in text["text"]
+        assert image["image_url"]["url"].endswith(f"{file_id[5:]}.jpg")
+    assert not any(key.startswith("_chask_") for message in messages for key in message)
